@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1"/>
+  <title>Flappy Austin (Yard Run)</title>
+  <style>
+    :root { --sky:#8fd3ff; --grass:#3fbf5b; --dirt:#b58b5a; }
+    html, body { height:100%; margin:0; font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; }
+    body { display:grid; place-items:center; background:#111; }
+
+    .wrap { width:min(92vw, 420px); }
+    .hud{
+      display:flex; justify-content:space-between; align-items:center;
+      color:#eee; margin-bottom:10px; gap:10px; flex-wrap:wrap; font-size:14px;
+    }
+    .hud b { font-size:16px; }
+    .btn{
+      border:0; border-radius:10px; padding:8px 12px;
+      background:#2d7dff; color:#fff; cursor:pointer; font-weight:600;
+    }
+    canvas{
+      width:100%;
+      aspect-ratio: 9/16;
+      background: var(--sky);
+      border-radius:18px;
+      box-shadow:0 12px 40px rgba(0,0,0,.45);
+      display:block;
+      touch-action: manipulation;
+    }
+    .hint{ margin-top:10px; color:#bbb; font-size:13px; text-align:center; line-height:1.35; }
+    kbd{ background:#222; color:#eee; border:1px solid #444; padding:2px 6px; border-radius:6px; font-size:12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hud">
+      <div>Score: <b id="score">0</b> &nbsp; Best: <b id="best">0</b></div>
+      <button class="btn" id="restart">Restart</button>
+    </div>
+
+    <canvas id="game" width="450" height="800"></canvas>
+
+    <div class="hint">
+      Press <kbd>Space</kbd> / <kbd>↑</kbd> or click/tap to jump. Avoid fences. Collect Starbucks & Celcius for extra points!
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const canvas = document.getElementById("game");
+      const ctx = canvas.getContext("2d");
+
+      const scoreEl = document.getElementById("score");
+      const bestEl = document.getElementById("best");
+      const restartBtn = document.getElementById("restart");
+
+      const W = canvas.width;
+      const H = canvas.height;
+
+      const groundH = 120;
+
+      // --- Images (same folder as this HTML file) ---
+      function loadImage(src) {
+        const img = new Image();
+        img.src = src;
+        img.decoding = "async";
+        return img;
+      }
+      const imgAustin = loadImage("./Austin.png");
+      const imgCelcius = loadImage("./celcius.png");
+      const imgStarbucks = loadImage("./Starbucks.png");
+
+      // Player (Austin) - larger
+      const dog = { x: 140, y: H * 0.48, r: 40, vy: 0 };
+
+      const physics = {
+        gravity: 0.45,
+        jump: -8.6,
+        maxFall: 12
+      };
+
+      const fences = [];
+      const fenceCfg = {
+        w: 78,
+        gap: 180,
+        minTop: 90,
+        spawnEvery: 110,
+        speed: 3.0
+      };
+
+      const collectibles = []; // {x,y,r,type,value,phase,collected}
+
+      let lastT = performance.now();
+      let running = false;
+      let gameOver = false;
+      let score = 0;
+      let best = Number(localStorage.getItem("flappy_austin_best") || "0");
+      bestEl.textContent = best;
+
+      let spawnAcc = 0;
+
+      function reset() {
+        dog.y = H * 0.48;
+        dog.vy = 0;
+        fences.length = 0;
+        collectibles.length = 0;
+        score = 0;
+        scoreEl.textContent = score;
+        spawnAcc = 0;
+        gameOver = false;
+        running = true;
+        lastT = performance.now();
+      }
+
+      function rand(min, max) { return Math.random() * (max - min) + min; }
+
+      function addFence() {
+        const topH = rand(fenceCfg.minTop, H - groundH - fenceCfg.minTop - fenceCfg.gap);
+        const f = { x: W + 10, topH, scored: false };
+        fences.push(f);
+
+        // Chance to spawn a collectible near the gap for extra points.
+        // 50% chance to spawn something; if spawn, 60% Starbucks, 40% Celcius.
+        if (Math.random() < 0.5) {
+          const gapCenterY = topH + fenceCfg.gap * 0.5;
+          const y = gapCenterY + rand(-fenceCfg.gap * 0.18, fenceCfg.gap * 0.18);
+          const x = f.x + fenceCfg.w * 0.5 + rand(-12, 12);
+          spawnCollectible(x, y);
+        }
+      }
+
+      function spawnCollectible(x,y){
+        // Keep internal type names "bone"/"ball".
+        // bone -> Starbucks, ball -> Celcius
+        const type = Math.random() < 0.6 ? "bone" : "ball";
+        collectibles.push({
+          x, y,
+          r: 28, // larger collision + larger draw
+          type,
+          value: type==="bone" ? 3 : 5,
+          phase: Math.random()*Math.PI*2,
+          collected: false
+        });
+      }
+
+      function jump() {
+        if (!running) reset();
+        if (gameOver) return;
+        dog.vy = physics.jump;
+      }
+
+      // Input
+      window.addEventListener("keydown", (e) => {
+        if (e.code === "Space" || e.code === "ArrowUp") { e.preventDefault(); jump(); }
+        if (e.code === "KeyR") { e.preventDefault(); reset(); }
+      });
+      canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); jump(); });
+      restartBtn.addEventListener("click", () => reset());
+
+      // Collision helpers
+      function circleRectCollision(cx, cy, r, rx, ry, rw, rh) {
+        const closestX = Math.max(rx, Math.min(cx, rx + rw));
+        const closestY = Math.max(ry, Math.min(cy, ry + rh));
+        const dx = cx - closestX;
+        const dy = cy - closestY;
+        return (dx * dx + dy * dy) <= r * r;
+      }
+
+      function circleHit(a,b){
+        const dx = a.x - b.x;
+        const dy = a.y - b.y;
+        return (dx*dx + dy*dy) <= Math.pow(a.r + b.r, 2);
+      }
+
+      function endGame() {
+        gameOver = true;
+        running = false;
+        if (score > best) {
+          best = score;
+          localStorage.setItem("flappy_austin_best", String(best));
+          bestEl.textContent = best;
+        }
+      }
+
+      // --- Yard background ---
+      function drawBackground() {
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--sky") || "#8fd3ff";
+        ctx.fillRect(0, 0, W, H);
+
+        // sun
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = "#fff2a8";
+        ctx.beginPath();
+        ctx.arc(W - 70, 70, 36, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+
+        // clouds
+        ctx.globalAlpha = 0.28;
+        ctx.fillStyle = "#fff";
+        const drift = (performance.now() * 0.03) % (W + 200) - 200;
+        for (let i = 0; i < 5; i++) {
+          const x = drift + i * 170;
+          const y = 90 + (i % 3) * 55;
+          ctx.beginPath();
+          ctx.ellipse(x + 55, y, 48, 22, 0, 0, Math.PI * 2);
+          ctx.ellipse(x + 92, y + 6, 38, 18, 0, 0, Math.PI * 2);
+          ctx.ellipse(x + 25, y + 10, 34, 16, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        // grass
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--grass") || "#3fbf5b";
+        ctx.fillRect(0, H - groundH, W, groundH);
+
+        ctx.fillStyle = "rgba(0,0,0,.06)";
+        for (let x = 0; x < W; x += 18) ctx.fillRect(x, H - groundH, 7, groundH);
+
+        // dirt
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--dirt") || "#b58b5a";
+        ctx.fillRect(0, H - 24, W, 24);
+
+        // yard line
+        ctx.strokeStyle = "rgba(255,255,255,.35)";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(0, H - groundH - 20);
+        ctx.lineTo(W, H - groundH - 20);
+        ctx.stroke();
+      }
+
+      // --- Fence drawing ---
+      function drawFenceSegment(x, y, w, h) {
+        ctx.fillStyle = "#c89a5b";
+        ctx.fillRect(x, y, w, h);
+
+        ctx.fillStyle = "rgba(0,0,0,.08)";
+        for (let px = x + 6; px < x + w; px += 14) {
+          ctx.fillRect(px, y, 2, h);
+        }
+
+        ctx.fillStyle = "#ad7d43";
+        ctx.fillRect(x, y, w, 10);
+        ctx.fillRect(x, y + h - 10, w, 10);
+
+        ctx.fillStyle = "rgba(0,0,0,.18)";
+        for (let px = x + 12; px < x + w; px += 22) {
+          ctx.beginPath(); ctx.arc(px, y + 8, 1.4, 0, Math.PI * 2); ctx.fill();
+          ctx.beginPath(); ctx.arc(px, y + h - 8, 1.4, 0, Math.PI * 2); ctx.fill();
+        }
+      }
+
+      function drawFences() {
+        for (const f of fences) {
+          const x = f.x;
+          const topH = f.topH;
+          const bottomY = topH + fenceCfg.gap;
+          const bottomH = (H - groundH) - bottomY;
+
+          drawFenceSegment(x, 0, fenceCfg.w, topH);
+          drawFenceSegment(x, bottomY, fenceCfg.w, bottomH);
+
+          ctx.globalAlpha = 0.85;
+          ctx.fillStyle = "#ff4d4d";
+          ctx.fillRect(x - 4, topH - 6, fenceCfg.w + 8, 6);
+          ctx.fillRect(x - 4, bottomY, fenceCfg.w + 8, 6);
+          ctx.globalAlpha = 1;
+        }
+      }
+
+      // --- Player drawing (Austin image) ---
+      function drawDog() {
+        const t = performance.now();
+        const bob = Math.sin(t * 0.02) * 2;
+
+        const size = dog.r * 3.2; // BIGGER visual size
+        if (!imgAustin.complete || imgAustin.naturalWidth === 0) {
+          ctx.fillStyle = "#fff";
+          ctx.beginPath();
+          ctx.arc(dog.x, dog.y + bob, dog.r, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+
+        ctx.drawImage(imgAustin, dog.x - size / 2, (dog.y + bob) - size / 2, size, size);
+      }
+
+      // --- Collectible drawings (images) ---
+      function drawBone(c) {
+        const size = c.r * 3.5; // BIGGER Starbucks
+        if (!imgStarbucks.complete || imgStarbucks.naturalWidth === 0) {
+          ctx.fillStyle = "#fff";
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(Math.sin(c.phase) * 0.06);
+        ctx.drawImage(imgStarbucks, -size / 2, -size / 2, size, size);
+        ctx.restore();
+      }
+
+      function drawBall(c) {
+        const size = c.r * 3.5; // BIGGER Celcius
+        if (!imgCelcius.complete || imgCelcius.naturalWidth === 0) {
+          ctx.fillStyle = "#fff";
+          ctx.beginPath();
+          ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(Math.sin(c.phase) * 0.12);
+        ctx.drawImage(imgCelcius, -size / 2, -size / 2, size, size);
+        ctx.restore();
+      }
+
+      function drawOverlay() {
+        if (!gameOver && running) return;
+
+        ctx.fillStyle = "rgba(0,0,0,.45)";
+        ctx.fillRect(0, 0, W, H);
+
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+
+        ctx.font = "800 44px system-ui";
+        ctx.fillText(gameOver ? "Bonk!" : "Austin Escape", W / 2, H * 0.38);
+
+        ctx.font = "600 20px system-ui";
+        ctx.fillText(
+          gameOver ? `Score: ${score}   Best: ${best}` : "Click / Tap or press Space to start",
+          W / 2, H * 0.45
+        );
+
+        ctx.font = "500 16px system-ui";
+        ctx.fillText(
+          gameOver ? "Press R or Restart to run again" : "Run through fence gaps. Starbucks/Celcius add points.",
+          W / 2, H * 0.51
+        );
+      }
+
+      // --- Update ---
+      function update(dt) {
+        const s = dt * 60;
+
+        dog.vy += physics.gravity * s;
+        if (dog.vy > physics.maxFall) dog.vy = physics.maxFall;
+        dog.y += dog.vy * s;
+
+        spawnAcc += s;
+        if (spawnAcc >= fenceCfg.spawnEvery) {
+          spawnAcc = 0;
+          addFence();
+        }
+
+        for (const f of fences) {
+          f.x -= fenceCfg.speed * s;
+          if (!f.scored && f.x + fenceCfg.w < dog.x - dog.r) {
+            f.scored = true;
+            score += 1;
+            scoreEl.textContent = score;
+          }
+        }
+
+        for (const c of collectibles) {
+          c.x -= fenceCfg.speed * s;
+          c.phase += 0.06 * s;
+          c.y += Math.sin(c.phase) * 0.3;
+
+          if (!c.collected && circleHit(dog, c)) {
+            c.collected = true;
+            score += c.value;
+            scoreEl.textContent = score;
+          }
+        }
+
+        while (fences.length && fences[0].x + fenceCfg.w < -20) fences.shift();
+
+        for (let i = collectibles.length - 1; i >= 0; i--) {
+          const c = collectibles[i];
+          if (c.x < -60 || c.collected) collectibles.splice(i, 1);
+        }
+
+        if (dog.y - dog.r < 0) { dog.y = dog.r; dog.vy = 0; }
+
+        if (dog.y + dog.r > H - groundH) endGame();
+
+        for (const f of fences) {
+          const x = f.x;
+          const topH = f.topH;
+          const bottomY = topH + fenceCfg.gap;
+          const bottomH = (H - groundH) - bottomY;
+
+          if (circleRectCollision(dog.x, dog.y, dog.r, x, 0, fenceCfg.w, topH)) { endGame(); break; }
+          if (circleRectCollision(dog.x, dog.y, dog.r, x, bottomY, fenceCfg.w, bottomH)) { endGame(); break; }
+        }
+      }
+
+      function frame(t) {
+        const dt = Math.min(0.05, (t - lastT) / 1000);
+        lastT = t;
+
+        if (running && !gameOver) update(dt);
+
+        drawBackground();
+        drawFences();
+
+        for (const c of collectibles) {
+          if (c.type === "bone") drawBone(c);
+          else drawBall(c);
+        }
+
+        drawDog();
+        drawOverlay();
+
+        requestAnimationFrame(frame);
+      }
+
+      running = false;
+      gameOver = false;
+      requestAnimationFrame(frame);
+    })();
+  </script>
+</body>
+</html>
